@@ -287,7 +287,7 @@ namespace KeycloakAdmin
         Id = realmName,
         _Realm = realmName,
         Enabled = true,
-        DefaultRoles = new[] { RoleConstants.admin, RoleConstants.user, RoleConstants.power_user }
+        DefaultRoles = new[] { RoleConstants.admin, RoleConstants.user }
       };
 
       var imported = await _client.ImportRealmAsync(realmName, realm);
