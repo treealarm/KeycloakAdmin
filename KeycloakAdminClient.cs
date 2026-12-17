@@ -417,15 +417,15 @@ namespace KeycloakAdmin
       return await _client.CreateRoleAsync(realmName, role);
     }
 
-    public async Task<bool> CreateUserAsync(string realmName, string username, string password, string email)
+    private const int RealmRolesPageSize = 100;
+    private const int UsersPageSize = 100;
+
+    public async Task<CreateUserResult> CreateUserAsync(string realmName, string username, string password, string email)
     {
-      var users = await _client.GetUsersAsync(realmName, username: username);
+      if (await FindUserAsync(realmName, username) != null)
+        return CreateUserResult.AlreadyExists;
 
-      var user = users?.Where(u => u.UserName == username).FirstOrDefault();
-      if (user != null) 
-        return true;
-
-      user = new User
+      var user = new User
       {
         UserName = username,
         FirstName = username,
@@ -439,60 +439,123 @@ namespace KeycloakAdmin
         Email = string.IsNullOrEmpty(email) ? $"{username}@example.com" : email
       };
 
-      return await _client.CreateUserAsync(realmName, user);
+      try
+      {
+        return await _client.CreateUserAsync(realmName, user)
+          ? CreateUserResult.Created
+          : CreateUserResult.Failed;
+      }
+      catch (FlurlHttpException ex) when (ex.StatusCode == 409)
+      {
+        // Another request created the username between the lookup and the POST.
+        return CreateUserResult.AlreadyExists;
+      }
     }
 
     public async Task<bool> AssignRolesToUserAsync(string realmName, string username, IEnumerable<Role> desiredRoles)
     {
-      // 1. Получаем пользователя
-      var users = await _client.GetUsersAsync(realmName, username: username);
-      var user = users?.FirstOrDefault(u => u.UserName == username);
+      var user = await FindUserAsync(realmName, username);
       if (user == null)
         return false;
 
-      // 2. Получаем текущие роли пользователя
       var currentRoles = (await _client.GetRealmRoleMappingsForUserAsync(realmName, user.Id)).ToList();
+      var allRealmRoles = await GetAllRealmRolesAsync(realmName);
+      var rolesByName = allRealmRoles
+        .Where(role => role.Name != null)
+        .GroupBy(role => role.Name!, StringComparer.Ordinal)
+        .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
 
-      // 3. Получаем все роли реалма (чтобы можно было найти полные объекты ролей)
-      var allRealmRoles = (await _client.GetRolesAsync(realmName, 0, 100, briefRepresentation: true)).ToList();
+      var desired = desiredRoles.ToList();
+      var rolesToAdd = new List<Role>();
+      foreach (var wanted in desired)
+      {
+        if (wanted?.Name == null || !rolesByName.TryGetValue(wanted.Name, out var role))
+          return false;
+        if (currentRoles.All(existing => existing.Name != role.Name))
+          rolesToAdd.Add(role);
+      }
 
-      // 4. Составляем список ролей, которые нужно добавить (тех, которых нет у пользователя)
-      var rolesToAdd = desiredRoles
-          .Select(r => allRealmRoles.FirstOrDefault(ar => ar.Name == r.Name))
-          .Where(r => r != null && currentRoles.All(cr => cr.Name != r.Name))
-          .ToList();
-
-      // 5. Составляем список ролей, которые нужно удалить (у пользователя, но нет в desiredRoles)
       var rolesToRemove = currentRoles
-          .Where(cr => desiredRoles.All(dr => dr.Name != cr.Name))
-          .ToList();
+        .Where(existing => desired.All(wanted => wanted?.Name != existing.Name))
+        .ToList();
 
-      // 6. Выполняем добавление и удаление
-      bool added = true, removed = true;
-      if (rolesToAdd.Any())
-        added = await _client.AddRealmRoleMappingsToUserAsync(realmName, user.Id, rolesToAdd!);
-      if (rolesToRemove.Any())
-        removed = await _client.DeleteRealmRoleMappingsFromUserAsync(realmName, user.Id, rolesToRemove);
+      // Add the new roles first: a failed add must leave the current assignments untouched.
+      if (rolesToAdd.Count > 0
+        && !await _client.AddRealmRoleMappingsToUserAsync(realmName, user.Id, rolesToAdd))
+        return false;
 
-      return added && removed;
+      if (rolesToRemove.Count > 0)
+      {
+        try
+        {
+          if (!await _client.DeleteRealmRoleMappingsFromUserAsync(realmName, user.Id, rolesToRemove))
+          {
+            await RollbackAddedRolesAsync(realmName, user.Id, rolesToAdd);
+            return false;
+          }
+        }
+        catch
+        {
+          await RollbackAddedRolesAsync(realmName, user.Id, rolesToAdd);
+          throw;
+        }
+      }
+
+      return true;
+    }
+
+    private async Task RollbackAddedRolesAsync(string realmName, string userId, IReadOnlyList<Role> addedRoles)
+    {
+      if (addedRoles.Count == 0)
+        return;
+
+      try
+      {
+        await _client.DeleteRealmRoleMappingsFromUserAsync(realmName, userId, addedRoles);
+      }
+      catch
+      {
+        // The original failure is what the caller reports; a failed rollback leaves both sets.
+      }
+    }
+
+    private async Task<List<Role>> GetAllRealmRolesAsync(string realmName)
+    {
+      var all = new List<Role>();
+      for (var first = 0; ; first += RealmRolesPageSize)
+      {
+        var page = (await _client.GetRolesAsync(realmName, first, RealmRolesPageSize, briefRepresentation: true))?.ToList();
+        if (page == null || page.Count == 0)
+          break;
+        all.AddRange(page);
+        if (page.Count < RealmRolesPageSize)
+          break;
+      }
+      return all;
     }
 
     public async Task<IEnumerable<Role>> GetRealmRolesAsync(string realmName)
     {
-      IEnumerable<Role>? roles = await _client.GetRolesAsync(realmName,0,100, briefRepresentation: true);
-      return roles;
+      return await GetAllRealmRolesAsync(realmName);
     }
     public async Task<IEnumerable<User>> GetUsersAsync(string realmName)
     {
-      var users = await _client.GetUsersAsync(realmName);
-      return users ?? Enumerable.Empty<User>();
+      var all = new List<User>();
+      for (var first = 0; ; first += UsersPageSize)
+      {
+        var page = (await _client.GetUsersAsync(realmName, first: first, max: UsersPageSize))?.ToList();
+        if (page == null || page.Count == 0)
+          break;
+        all.AddRange(page);
+        if (page.Count < UsersPageSize)
+          break;
+      }
+      return all;
     }
 
     public async Task<IEnumerable<Role>> GetUserRolesAsync(string realmName, string userName)
     {
-      var users = await _client.GetUsersAsync(realmName, username: userName);
-
-      var user = users?.Where(u => u.UserName == userName).FirstOrDefault();
+      var user = await FindUserAsync(realmName, userName);
       if (user == null)
         return Enumerable.Empty<Role>();
 
@@ -502,18 +565,15 @@ namespace KeycloakAdmin
 
     public async Task<bool> DeleteUserAsync(string realmName, string userName)
     {
+      var user = await FindUserAsync(realmName, userName);
+      if (user == null)
+        return false;
+
       try
       {
-        var users = await _client.GetUsersAsync(realmName, username: userName);
-
-        var user = users?.Where(u => u.UserName == userName).FirstOrDefault();
-        if (user == null)
-          return false;
-
-        await _client.DeleteUserAsync(realmName, user.Id);
-        return true;
+        return await _client.DeleteUserAsync(realmName, user.Id);
       }
-      catch (Exception)
+      catch (FlurlHttpException ex) when (ex.StatusCode == 404)
       {
         return false;
       }
@@ -550,8 +610,18 @@ namespace KeycloakAdmin
     // Keycloak's username search matches substrings: "admin" also finds "admin2".
     private async Task<User?> FindUserAsync(string realmName, string userName)
     {
-      var users = await _client.GetUsersAsync(realmName, username: userName);
-      return users?.FirstOrDefault(u => string.Equals(u.UserName, userName, StringComparison.OrdinalIgnoreCase));
+      for (var first = 0; ; first += UsersPageSize)
+      {
+        var users = await _client.GetUsersAsync(
+          realmName, first: first, username: userName, max: UsersPageSize);
+        var page = users?.ToList() ?? [];
+        var match = page.FirstOrDefault(
+          u => string.Equals(u.UserName, userName, StringComparison.OrdinalIgnoreCase));
+        if (match != null)
+          return match;
+        if (page.Count < UsersPageSize)
+          return null;
+      }
     }
 
     public async Task<RsaSecurityKey?> GetRealmPublicKeyAsync(string realm, string? kid = null)

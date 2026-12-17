@@ -7,6 +7,13 @@ using System.Security.Cryptography;
 
 namespace KeycloakAdmin
 {
+  public enum CreateUserResult
+  {
+    Created,
+    AlreadyExists,
+    Failed,
+  }
+
   public interface IKeycloakAdminClient
   {
     public static RsaSecurityKey BuildRSAKey(string publicKeyJWT)
@@ -30,7 +37,7 @@ namespace KeycloakAdmin
     Task<bool> DeleteRealmAsync(string realmName);
     Task<bool> AddRealmToCustomerAsync(string realmName, string customerUserName, string customerRealmName);
     Task<bool> RemoveRealmFromCustomerAsync(string realmName, string customerUserName, string customerRealmName);
-    Task<bool> CreateUserAsync(string realmName, string username, string password, string email);
+    Task<CreateUserResult> CreateUserAsync(string realmName, string username, string password, string email);
     Task<bool> CreateRoleAsync(string realmName, string roleName);
     Task<bool> AssignRolesToUserAsync(string realmName, string username, IEnumerable<Role> roles);
 

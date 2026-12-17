@@ -35,6 +35,9 @@ jobs:
     - name: Build
       run: dotnet build --configuration Release KeycloakAdmin.sln
 
+    - name: Test
+      run: dotnet test --no-build --configuration Release KeycloakAdmin.sln
+
     # A push to main is a build; a tag is a release. The tag has to name the version in
     # KeycloakAdmin.csproj, so a release cannot go out under the wrong number, and a version already on
     # nuget.org fails the push instead of being skipped: --skip-duplicate once let a fix sit
